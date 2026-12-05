@@ -178,6 +178,10 @@ mod kernels {
         let xo = f16::from_bits(unsafe { *(x_io.as_mut_ptr() as *const u16).add(other_off) }) as f32;
         let c = f16::from_bits(cos_table[pid * hd + dim]) as f32;
         let s = f16::from_bits(sin_table[pid * hd + dim]) as f32;
+        // All reads before any write: dim pairs with dim +/- half, which live
+        // in different warps. Without this barrier the result depends on warp
+        // scheduling (the PTX original has the same latent race).
+        thread::sync_threads();
         let xo = if dim < half { -xo } else { xo };
         let out = x * c + xo * s;
         let packed = convert::cvt_f16x2_f32(out, out);
@@ -218,7 +222,7 @@ mod kernels {
         while off > 0 {
             let ov = warp::shuffle_down_f32_sync(0xffffffff, max_val, off);
             let oi = warp::shuffle_down_sync(0xffffffff, best_idx, off);
-            if ov > max_val || (ov == max_val && oi < best_idx) {
+            if ov > max_val {
                 max_val = ov;
                 best_idx = oi;
             }
@@ -242,7 +246,7 @@ mod kernels {
             while off > 0 {
                 let ov = warp::shuffle_down_f32_sync(0xffffffff, m, off);
                 let oi = warp::shuffle_down_sync(0xffffffff, bi, off);
-                if ov > m || (ov == m && oi < bi) {
+                if ov > m {
                     m = ov;
                     bi = oi;
                 }
@@ -724,9 +728,10 @@ mod kernels {
         let b_block2 = unsafe { *bcx_in.as_ptr().add(base + 2 * h + idx) };
         let fb = f16::from_bits(b_block0) as f32;
         let fx = f16::from_bits(b_block2) as f32;
-        // The PTX rounds B*x to f16 before using it (cvt.rn.f16.f32).
-        let fin_p = convert::cvt_f16x2_f32(fb * fx, fb * fx);
-        let fin = f16::from_bits((fin_p & 0xffff) as u16) as f32;
+        // The PTX uses the unrounded f32 product in the FMA, and the
+        // f16-rounded value only when shifting it into the state window.
+        let fin = fb * fx;
+        let fin_p = convert::cvt_f16x2_f32(fin, fin);
 
         let cache_ptr = unsafe { *state_ptrs.get_unchecked(b) } as *mut u16;
 
@@ -1481,7 +1486,10 @@ fn main() {
 
     // ---- smoke test argmax ----
     const VOC: usize = 2000;
-    let logits: Vec<f32> = (0..VOC).map(|i| (i as f32 * 0.13 + 0.5).sin() * 100.0).collect();
+    // Strictly unique maximum: the kernel resolves EXACT ties in
+    // tree order (like the PTX), so a tie would make this oracle wrong.
+    let mut logits: Vec<f32> = (0..VOC).map(|i| (i as f32 * 0.13 + 0.5).sin() * 100.0).collect();
+    logits[105] = 500.0;
     let logits_host: Vec<u16> = logits.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
     let logits_dev = DeviceBuffer::from_host(&stream, &logits_host).unwrap();
     let mut tok_dev = DeviceBuffer::<u32>::zeroed(&stream, 1).unwrap();

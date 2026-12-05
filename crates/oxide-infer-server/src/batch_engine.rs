@@ -762,6 +762,13 @@ impl BatchEngine {
         }
         let b_u32 = b as u32;
         let stream = gpu.compute_stream();
+        let dump_layers = std::env::var("OXIDE_DUMP_LAYERS").ok();
+        let dump_now = if dump_layers.is_some() {
+            static STEP_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            STEP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+        } else {
+            false
+        };
         // Optional whole-step timing: GPU busy vs wall (includes launch overhead).
         let prof_step = std::env::var("OXIDE_PROFILE_STEP").is_ok();
         let step_ev0 = if prof_step {
@@ -1691,6 +1698,13 @@ impl BatchEngine {
                 )?;
                 self.launch_residual_auto(&self.scratch.hidden, &self.scratch.ffn_out, b_u32, stream)?;
             }
+            if dump_now {
+                if let Some(dir) = &dump_layers {
+                    let host = self.scratch.hidden.inner().to_host_vec(stream)?;
+                    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    std::fs::write(format!("{dir}/layer_{l_idx}.bin"), bytes).ok();
+                }
+            }
             phase!();
         }
         debug_assert!(!prof || mark == 1 + layers.len() * 7);
@@ -1758,6 +1772,15 @@ impl BatchEngine {
         let d_logits = self.scratch.logits.inner_mut().cu_deviceptr();
         self.lt.gemm(stream, VOCAB, HIDDEN, b_u32 as usize, d_tbl, d_x, d_logits)?;
 
+        if let Ok(dir) = std::env::var("OXIDE_DUMP_LOGITS") {
+            static DUMP_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = DUMP_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 6 {
+                let host = self.scratch.logits.inner().to_host_vec(stream)?;
+                let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(format!("{dir}/logits_{n}.bin"), bytes).ok();
+            }
+        }
         let d_out = self.scratch.tokens_out.inner().cu_deviceptr();
         let d_logits = self.scratch.logits.inner().cu_deviceptr();
         if let Some(ok) = &self.oxide_kernels {
