@@ -571,15 +571,20 @@ impl BatchEngine {
             &mut hd as *mut _ as *mut c_void,
             &mut rows_u as *mut _ as *mut c_void,
         ];
-        unsafe {
-            launch_kernel_on_stream(
-                &self.attn_pack_q,
-                (rows_u, 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut args_pack,
-            )?;
+        let gemm_attn_i8 = std::env::var("OXIDE_GEMM_ATTN_I8").map(|v| v != "0").unwrap_or(true);
+        if let Some(ok) = self.oxide_kernels.as_ref().filter(|_| gemm_attn_i8) {
+            ok.attn_pack_q(stream, q_in, (rows * HIDDEN) as u64, q_out, (rows * HIDDEN) as u64, nq, hd, rows_u)?;
+        } else {
+            unsafe {
+                launch_kernel_on_stream(
+                    &self.attn_pack_q,
+                    (rows_u, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut args_pack,
+                )?;
+            }
         }
 
         let mut scores = self.scratch.attn_scores.inner_mut().cu_deviceptr();
@@ -626,15 +631,26 @@ impl BatchEngine {
                 &mut window_u as *mut _ as *mut c_void,
                 &mut sc as *mut _ as *mut c_void,
             ];
-            unsafe {
-                launch_kernel_on_stream(
-                    &self.attn_softmax,
-                    (rows_u, 4, 1),
-                    (128, 1, 1),
-                    0,
+            if let Some(ok) = self.oxide_kernels.as_ref().filter(|_| gemm_attn_i8) {
+                ok.attn_softmax_mask(
                     stream,
-                    &mut args_sm,
+                    scores, (4 * rows * keys) as u64,
+                    p, (4 * rows * keys) as u64,
+                    sums_k, (4 * rows) as u64,
+                    slen_ptr, rows as u64,
+                    rows_u, 4, keys_u, t_lo_u, window_u, sc,
                 )?;
+            } else {
+                unsafe {
+                    launch_kernel_on_stream(
+                        &self.attn_softmax,
+                        (rows_u, 4, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        &mut args_sm,
+                    )?;
+                }
             }
 
             // PV: out[128][4*rows] = V[keys][128]^T * P[4*rows][keys]^T.
@@ -663,15 +679,26 @@ impl BatchEngine {
             &mut nq as *mut _ as *mut c_void,
             &mut hd as *mut _ as *mut c_void,
         ];
-        unsafe {
-            launch_kernel_on_stream(
-                &self.attn_gate_scatter,
-                (nq, rows_u, 1),
-                (hd, 1, 1),
-                0,
+        if let Some(ok) = self.oxide_kernels.as_ref().filter(|_| gemm_attn_i8) {
+            ok.attn_gate_scatter(
                 stream,
-                &mut args_g,
+                ctx_ptr, (rows * HIDDEN) as u64,
+                tmp_ptr, (4 * rows * HEAD_DIM) as u64,
+                gate_ptr, (rows * NUM_Q_HEADS) as u64,
+                sums_ptr, (4 * rows * NUM_KV_HEADS) as u64,
+                rows_u, nq, hd,
             )?;
+        } else {
+            unsafe {
+                launch_kernel_on_stream(
+                    &self.attn_gate_scatter,
+                    (nq, rows_u, 1),
+                    (hd, 1, 1),
+                    0,
+                    stream,
+                    &mut args_g,
+                )?;
+            }
         }
         let _ = n_u;
         Ok(())
@@ -950,6 +977,7 @@ impl BatchEngine {
                 let mut d_cw = conv.conv_weight.inner().cu_deviceptr();
                 let mut k_len = 7u32;
                 let mut bs = b_u32;
+                let rows_u64 = b as u64;
                 if prefill.is_some() {
                     // Build this layer's per-token conv-state rows from the
                     // wave's B*x history (carry for pre-chunk positions).
@@ -979,15 +1007,29 @@ impl BatchEngine {
                         &mut bcx_row_bytes as *mut _ as *mut c_void,
                         &mut x_off_bytes as *mut _ as *mut c_void,
                     ];
-                    unsafe {
-                        launch_kernel_on_stream(
-                            &self.conv_state_prefill,
-                            (16, b_u32, 1),
-                            (128, 1, 1),
-                            0,
+                    let conv_state_i8 = std::env::var("OXIDE_CONV_STATE_I8").map(|v| v != "0").unwrap_or(true);
+                    if let Some(ok) = self.oxide_kernels.as_ref().filter(|_| conv_state_i8) {
+                        ok.conv_state_prefill(
                             stream,
-                            &mut args_fill,
+                            d_pool, (mb * HIDDEN * 6) as u64,
+                            d_carry, b as u64,
+                            d_origin, rows_u64,
+                            d_lpos, rows_u64,
+                            d_bcx_fill, (b * 3 * HIDDEN * 2) as u64,
+                            HIDDEN as u32, k_len, b_u32,
+                            row_stride, bcx_row_bytes, x_off_bytes,
                         )?;
+                    } else {
+                        unsafe {
+                            launch_kernel_on_stream(
+                                &self.conv_state_prefill,
+                                (16, b_u32, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                &mut args_fill,
+                            )?;
+                        }
                     }
                 }
                 phase!();

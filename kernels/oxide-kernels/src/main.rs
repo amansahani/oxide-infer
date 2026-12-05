@@ -724,7 +724,9 @@ mod kernels {
         let b_block2 = unsafe { *bcx_in.as_ptr().add(base + 2 * h + idx) };
         let fb = f16::from_bits(b_block0) as f32;
         let fx = f16::from_bits(b_block2) as f32;
-        let fin = fb * fx;
+        // The PTX rounds B*x to f16 before using it (cvt.rn.f16.f32).
+        let fin_p = convert::cvt_f16x2_f32(fb * fx, fb * fx);
+        let fin = f16::from_bits((fin_p & 0xffff) as u16) as f32;
 
         let cache_ptr = unsafe { *state_ptrs.get_unchecked(b) } as *mut u16;
 
@@ -746,8 +748,7 @@ mod kernels {
         for k in 1..k_minus_1 {
             unsafe { *cache_ptr.add(state_off + k - 1) = *cache_ptr.add(state_off + k) };
         }
-        let pfin = convert::cvt_f16x2_f32(fin, fin);
-        unsafe { *cache_ptr.add(state_off + k_minus_1 - 1) = (pfin & 0xffff) as u16; }
+        unsafe { *cache_ptr.add(state_off + k_minus_1 - 1) = (fin_p & 0xffff) as u16; }
 
         // gate multiply
         let hb = unsafe { *bcx_in.as_ptr().add(base + h + idx) };
@@ -756,6 +757,250 @@ mod kernels {
         let packed = convert::cvt_f16x2_f32(out, out);
         let out_off = b * h + idx;
         unsafe { *y_out.get_unchecked_mut(out_off) = (packed & 0xffff) as u16; }
+    }
+
+    /// Builds one prefill conv-state row per (token row, channel): the last
+    /// k_len-1 (B*x) values of the causal window, taken from the wave's bcx
+    /// buffer or the request's carried history when the window predates it.
+    /// Grid (hidden/256, rows, 1), block (256, 1, 1).
+    #[kernel]
+    pub fn conv_state_prefill_fp16(
+        mut pool: DisjointSlice<u16>,
+        carry_tbl: &[u64],
+        origin_tbl: &[i32],
+        pos_tbl: &[i32],
+        bcx: &[u8],
+        hidden: u32,
+        k_len: u32,
+        rows: u32,
+        row_stride: u32,
+        bcx_row_bytes: u32,
+        x_off_bytes: u32,
+    ) {
+        let row = thread::blockIdx_y() as usize;
+        if row >= rows as usize {
+            return;
+        }
+        let idx = thread::blockIdx_x() as usize * 256 + thread::threadIdx_x() as usize;
+        if idx >= hidden as usize {
+            return;
+        }
+        let dst_base = row * row_stride as usize;
+        let origin = unsafe { *origin_tbl.get_unchecked(row) };
+        let lpos = unsafe { *pos_tbl.get_unchecked(row) };
+        let carry_p = unsafe { *carry_tbl.get_unchecked(row) } as *const u16;
+        let km1 = (k_len - 1) as usize;
+        let bcxb = bcx_row_bytes as usize;
+        let xoff = x_off_bytes as usize;
+
+        for k in 0..km1 {
+            let j = lpos + k as i32 - 6;
+            let v: u16 = if j < 0 {
+                unsafe { *carry_p.add(idx * 6 + (6 + j) as usize) }
+            } else {
+                let roff = (origin + j) as usize * bcxb;
+                let hb = u16::from_le_bytes([
+                    unsafe { *bcx.get_unchecked(roff + idx * 2) },
+                    unsafe { *bcx.get_unchecked(roff + idx * 2 + 1) },
+                ]);
+                let hx = u16::from_le_bytes([
+                    unsafe { *bcx.get_unchecked(roff + xoff + idx * 2) },
+                    unsafe { *bcx.get_unchecked(roff + xoff + idx * 2 + 1) },
+                ]);
+                let fb = f16::from_bits(hb) as f32;
+                let fx = f16::from_bits(hx) as f32;
+                let packed = convert::cvt_f16x2_f32(fb * fx, fb * fx);
+                (packed & 0xffff) as u16
+            };
+            unsafe { *pool.get_unchecked_mut(dst_base + idx * 6 + k) = v; }
+        }
+    }
+
+    /// Repack Q from [row][head][dim] to [head][row][dim] for the GEMM
+    /// prefill attention (one CTA per row). Grid (rows, 1, 1), block (256, 1, 1).
+    #[kernel]
+    pub fn batched_attn_pack_q_fp16(
+        q_in: &[u16],
+        mut q_pack: DisjointSlice<u16>,
+        num_heads: u32,
+        head_dim: u32,
+        rows: u32,
+    ) {
+        let row = thread::blockIdx_x() as usize;
+        let nh = num_heads as usize;
+        let hd = head_dim as usize;
+        let per_head = hd / 4;
+        let units = nh * per_head;
+        let src_base = row * nh * hd;
+
+        let mut idx = thread::threadIdx_x() as usize;
+        while idx < units {
+            let head = idx / per_head;
+            let within = idx % per_head;
+            let s_off = src_base + head * hd + within * 4;
+            let d_off = ((head * rows as usize + row) * hd) + within * 4;
+            let sptr = unsafe { q_in.as_ptr().add(s_off) } as *const u32;
+            let dptr = unsafe { q_pack.as_mut_ptr().add(d_off) } as *mut u32;
+            let v0 = unsafe { sptr.read() };
+            let v1 = unsafe { sptr.add(1).read() };
+            unsafe { dptr.write(v0) };
+            unsafe { dptr.add(1).write(v1) };
+            idx += 256;
+        }
+    }
+
+    /// Mask + softmax over the GEMM-preflight score tile and gate+scatter the
+    /// normalised weights. One CTA per (row, head), block (128, 1, 1).
+    ///
+    /// scores: [row*heads + head][keys] f32; p_out: same shape f16;
+    /// sums: [head*rows + row] f32; seq_lens: [rows] u32.
+    #[kernel]
+    pub fn batched_attn_softmax_mask_fp16(
+        scores: &[f32],
+        mut p_out: DisjointSlice<u16>,
+        mut sums: DisjointSlice<f32>,
+        seq_lens: &[u32],
+        rows: u32,
+        keys: u32,
+        t_lo: u32,
+        window: u32,
+        scale: f32,
+    ) {
+        static mut S_WARP: SharedArray<f32, 4> = SharedArray::UNINIT;
+        let tid = thread::threadIdx_x() as usize;
+        let row = thread::blockIdx_x() as usize;
+        let h = thread::blockIdx_y() as usize;
+        let nrows = rows as usize;
+        let nkeys = keys as usize;
+        let j = h * nrows + row;
+
+        let slen = unsafe { *seq_lens.get_unchecked(row) };
+        let mut hi = slen.wrapping_sub(t_lo) as usize;
+        if hi > nkeys {
+            hi = nkeys;
+        }
+        let mut lo = 0usize;
+        if window != 0 && slen > window {
+            lo = (slen - window - t_lo) as usize;
+        }
+
+        let s_base = j * nkeys;
+        let p_base = j * nkeys;
+
+        // pass 1: max
+        let mut m = -1.0e30f32;
+        let mut u = lo + tid;
+        while u < hi {
+            let v = unsafe { *scores.get_unchecked(s_base + u) } * scale;
+            if v > m {
+                m = v;
+            }
+            u += 128;
+        }
+        m = warp_max(m);
+        let lane = tid & 31;
+        let warp_id = tid >> 5;
+        if lane == 0 {
+            unsafe { S_WARP[warp_id] = m; }
+        }
+        thread::sync_threads();
+        let mut m = unsafe { S_WARP[0] };
+        let v1 = unsafe { S_WARP[1] };
+        let v2 = unsafe { S_WARP[2] };
+        let v3 = unsafe { S_WARP[3] };
+        if v1 > m { m = v1; }
+        if v2 > m { m = v2; }
+        if v3 > m { m = v3; }
+
+        // pass 2: exp + mask
+        let mut s = 0.0f32;
+        let mut u = tid;
+        while u < nkeys {
+            let mut e = 0.0f32;
+            if u >= lo && u < hi {
+                let x = unsafe { *scores.get_unchecked(s_base + u) } * scale;
+                e = float::ex2_approx_f32((x - m) * 1.442695041f32);
+                s += e;
+            }
+            let packed = convert::cvt_f16x2_f32(e, e);
+            unsafe { *p_out.get_unchecked_mut(p_base + u) = (packed & 0xffff) as u16; }
+            u += 128;
+        }
+        s = warp_sum(s);
+        thread::sync_threads();
+        if lane == 0 {
+            unsafe { S_WARP[warp_id] = s; }
+        }
+        thread::sync_threads();
+        let total = unsafe { S_WARP[0] } + unsafe { S_WARP[1] } + unsafe { S_WARP[2] } + unsafe { S_WARP[3] };
+        if tid == 0 {
+            unsafe { *sums.get_unchecked_mut(j) = total; }
+        }
+    }
+
+    /// Gate + normalise + scatter the attention output.
+    /// context[row][head][d] = f16(attn_tmp[head*rows+row][d] * sigmoid(gate[row][head]) / sums[...])
+    /// Grid (heads, rows, 1), block (head_dim, 1, 1).
+    #[kernel]
+    pub fn batched_attn_gate_scatter_fp16(
+        mut context_out: DisjointSlice<u16>,
+        attn_tmp: &[u16],
+        gate_in: &[u16],
+        sums: &[f32],
+        rows: u32,
+        num_heads: u32,
+        head_dim: u32,
+    ) {
+        let head = thread::blockIdx_x() as usize;
+        let row = thread::blockIdx_y() as usize;
+        let nh = num_heads as usize;
+        let hd = head_dim as usize;
+        if head >= nh || row >= rows as usize {
+            return;
+        }
+        let j = head * rows as usize + row;
+
+        let g = f16::from_bits(unsafe { *gate_in.get_unchecked(row * nh + head) }) as f32;
+        let ex = float::ex2_approx_f32(g * -1.442695041f32);
+        let sig = 1.0f32 / (ex + 1.0f32);
+        let den = unsafe { *sums.get_unchecked(j) };
+        let scl = sig / den;
+
+        let tmp_base = j * hd;
+        let ctx_base = (row * nh + head) * hd;
+        let stride = thread::blockDim_x() as usize;
+        let mut d = thread::threadIdx_x() as usize;
+        while d < hd {
+            let v = f16::from_bits(unsafe { *attn_tmp.get_unchecked(tmp_base + d) }) as f32;
+            let packed = convert::cvt_f16x2_f32(v * scl, v * scl);
+            unsafe { *context_out.get_unchecked_mut(ctx_base + d) = (packed & 0xffff) as u16; }
+            d += stride;
+        }
+    }
+
+    #[inline(always)]
+    fn warp_max(val: f32) -> f32 {
+        let mut v = val;
+        let mut off = 16u32;
+        while off > 0 {
+            let o = warp::shuffle_down_f32_sync(0xffffffff, v, off);
+            if o > v {
+                v = o;
+            }
+            off >>= 1;
+        }
+        v
+    }
+
+    #[inline(always)]
+    fn warp_sum(val: f32) -> f32 {
+        let mut v = val;
+        v += warp::shuffle_down_f32_sync(0xffffffff, v, 16);
+        v += warp::shuffle_down_f32_sync(0xffffffff, v, 8);
+        v += warp::shuffle_down_f32_sync(0xffffffff, v, 4);
+        v += warp::shuffle_down_f32_sync(0xffffffff, v, 2);
+        v += warp::shuffle_down_f32_sync(0xffffffff, v, 1);
+        v
     }
 
     /// GQA attention with online softmax for decode (head_dim, 128).
@@ -1265,6 +1510,50 @@ fn main() {
     }
     let ok = tok[0] as usize == want0 && tok2[0] as usize == VOC - 1;
     println!("argmax batch0 want={want0} got={} | batch1 spiked got={} {}", tok[0], tok2[0], if ok { "ok" } else { "FAIL" });
+
+    // ---- pack_q: [row][head][dim] -> [head][row][dim] ----
+    const ROWS: usize = 4;
+    const NH_PQ: usize = 2;
+    const HD_PQ: usize = 8;
+    let qsrc: Vec<u16> = (0..ROWS * NH_PQ * HD_PQ).map(|i| i as u16).collect();
+    let qsrc_dev = DeviceBuffer::from_host(&stream, &qsrc).unwrap();
+    let mut qpack_dev = DeviceBuffer::<u16>::zeroed(&stream, ROWS * NH_PQ * HD_PQ).unwrap();
+    let cfg_pq = LaunchConfig { grid_dim: (ROWS as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+    unsafe {
+        module.batched_attn_pack_q_fp16(&stream, cfg_pq, &qsrc_dev, &mut qpack_dev, NH_PQ as u32, HD_PQ as u32, ROWS as u32)
+            .expect("pack_q launch");
+    }
+    stream.synchronize().unwrap();
+    let qpack = qpack_dev.to_host_vec(&stream).unwrap();
+    let mut pack_ok = true;
+    for row in 0..ROWS { for head in 0..NH_PQ { for d in 0..HD_PQ {
+        if qpack[(head * ROWS + row) * HD_PQ + d] != qsrc[(row * NH_PQ + head) * HD_PQ + d] { pack_ok = false; }
+    }}}
+    println!("pack_q {}", if pack_ok { "ok" } else { "FAIL" });
+
+    // ---- softmax_mask: single (row, head), keys = 8, no window ----
+    let keys = 8usize;
+    let scores: Vec<f32> = (0..keys).map(|i| (i as f32 - 3.5) * 0.5).collect();
+    let scores_dev = DeviceBuffer::from_host(&stream, &scores).unwrap();
+    let mut p_dev = DeviceBuffer::<u16>::zeroed(&stream, keys).unwrap();
+    let mut sums_dev = DeviceBuffer::<f32>::zeroed(&stream, 1).unwrap();
+    let seq: Vec<u32> = vec![keys as u32];
+    let seq_dev = DeviceBuffer::from_host(&stream, &seq).unwrap();
+    let cfg_sm = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+    let scale = 0.5f32;
+    unsafe {
+        module.batched_attn_softmax_mask_fp16(&stream, cfg_sm, &scores_dev, &mut p_dev, &mut sums_dev, &seq_dev,
+            1, keys as u32, 0, 0, scale).expect("softmax launch");
+    }
+    stream.synchronize().unwrap();
+    let p = p_dev.to_host_vec(&stream).unwrap();
+    let sum = sums_dev.to_host_vec(&stream).unwrap()[0];
+    let m = scores.iter().cloned().fold(f32::MIN, f32::max) * scale;
+    let exps: Vec<f32> = scores.iter().map(|&s| ((s * scale - m) * 1.442695041f32).exp2()).collect();
+    let ref_sum: f32 = exps.iter().sum();
+    let mut sm_err = (sum - ref_sum).abs() as f64;
+    for i in 0..keys { sm_err = sm_err.max((f16::from_bits(p[i]).to_f32() - exps[i]).abs() as f64); }
+    println!("softmax_mask err = {sm_err:.6} {}", if sm_err < 1e-2 { "ok" } else { "FAIL" });
 }
 
 struct Rng(u64);
