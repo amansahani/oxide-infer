@@ -118,6 +118,17 @@ Loader/dispatch changes additionally need:
 
 ## 4. Phases
 
+### Status (2026-12-05): serving path has ZERO inline PTX
+- 18 cuda-oxide kernels per arch artifact (sm_80..sm_121) cover the whole
+  text serving path: norms, residual, swiglu, rope, embedding, argmax,
+  qk-norm, sigmoid gate, kv copy, conv1d gating, conv-state prefill,
+  online/split/split4/combine attention, pack_q, softmax-mask, gate-scatter.
+- Every ported kernel verified bit-exact against its PTX original (isolated
+  per-kernel A/B on a long prompt exercising GEMM attention).
+- Remaining inline PTX, none of it on the text serving path: vision tower
+  (14 kernels, multimodal only), the legacy scalar reference path
+  (OXIDE_SCALAR_PREFILL), and test/bench/debug binaries.
+
 ### Status (2026-11-14)
 - **Phase 0 DONE** - `kernels/oxide-kernels/` crate + multi-arch committed
   PTX (sm_80/90/100/103/110/120/121) + `OxideKernels` loader (device SM
