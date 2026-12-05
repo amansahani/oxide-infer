@@ -132,7 +132,7 @@ mod kernels {
         let u = up[tid];
         let gf = f16::from_bits(g) as f32;
         let uf = f16::from_bits(u) as f32;
-        let ex = float::ex2_approx_f32(gf * -1.4426950218889634f32);
+        let ex = float::ex2_approx_ftz_f32(gf * -1.4426950218889634f32);
         let silu = gf / (1.0 + ex);
         let v = uf * silu;
         let packed = convert::cvt_f16x2_f32(v, v);
@@ -397,10 +397,10 @@ mod kernels {
 
             // key 0
             if s0 > m {
-                let corr = float::ex2_approx_f32((m - s0) * 1.442695041f32);
+                let corr = float::ex2_approx_ftz_f32((m - s0) * 1.442695041f32);
                 a0 *= corr; a1 *= corr; a2 *= corr; a3 *= corr; s *= corr; m = s0;
             }
-            let w0 = float::ex2_approx_f32((s0 - m) * 1.442695041f32);
+            let w0 = float::ex2_approx_ftz_f32((s0 - m) * 1.442695041f32);
             s += w0;
             let v0 = f16::from_bits(unsafe { *v_ptr.add(kvbase) }) as f32;
             let v1 = f16::from_bits(unsafe { *v_ptr.add(kvbase + 1) }) as f32;
@@ -414,10 +414,10 @@ mod kernels {
             // key 1
             if has1 {
                 if s1 > m {
-                    let corr = float::ex2_approx_f32((m - s1) * 1.442695041f32);
+                    let corr = float::ex2_approx_ftz_f32((m - s1) * 1.442695041f32);
                     a0 *= corr; a1 *= corr; a2 *= corr; a3 *= corr; s *= corr; m = s1;
                 }
-                let w1 = float::ex2_approx_f32((s1 - m) * 1.442695041f32);
+                let w1 = float::ex2_approx_ftz_f32((s1 - m) * 1.442695041f32);
                 s += w1;
                 let v0 = f16::from_bits(unsafe { *v_ptr.add(kv1) }) as f32;
                 let v1 = f16::from_bits(unsafe { *v_ptr.add(kv1 + 1) }) as f32;
@@ -432,10 +432,10 @@ mod kernels {
             // key 2
             if has2 {
                 if s2 > m {
-                    let corr = float::ex2_approx_f32((m - s2) * 1.442695041f32);
+                    let corr = float::ex2_approx_ftz_f32((m - s2) * 1.442695041f32);
                     a0 *= corr; a1 *= corr; a2 *= corr; a3 *= corr; s *= corr; m = s2;
                 }
-                let w2 = float::ex2_approx_f32((s2 - m) * 1.442695041f32);
+                let w2 = float::ex2_approx_ftz_f32((s2 - m) * 1.442695041f32);
                 s += w2;
                 let v0 = f16::from_bits(unsafe { *v_ptr.add(kv2) }) as f32;
                 let v1 = f16::from_bits(unsafe { *v_ptr.add(kv2 + 1) }) as f32;
@@ -450,10 +450,10 @@ mod kernels {
             // key 3
             if has3 {
                 if s3 > m {
-                    let corr = float::ex2_approx_f32((m - s3) * 1.442695041f32);
+                    let corr = float::ex2_approx_ftz_f32((m - s3) * 1.442695041f32);
                     a0 *= corr; a1 *= corr; a2 *= corr; a3 *= corr; s *= corr; m = s3;
                 }
-                let w3 = float::ex2_approx_f32((s3 - m) * 1.442695041f32);
+                let w3 = float::ex2_approx_ftz_f32((s3 - m) * 1.442695041f32);
                 s += w3;
                 let v0 = f16::from_bits(unsafe { *v_ptr.add(kv3) }) as f32;
                 let v1 = f16::from_bits(unsafe { *v_ptr.add(kv3 + 1) }) as f32;
@@ -570,7 +570,7 @@ mod kernels {
             let sc = dot * 0.0883883476f32;
 
             if sc > m {
-                let corr = float::ex2_approx_f32((m - sc) * 1.442695041f32);
+                let corr = float::ex2_approx_ftz_f32((m - sc) * 1.442695041f32);
                 a0 *= corr;
                 a1 *= corr;
                 a2 *= corr;
@@ -578,7 +578,7 @@ mod kernels {
                 s *= corr;
                 m = sc;
             }
-            let w = float::ex2_approx_f32((sc - m) * 1.442695041f32);
+            let w = float::ex2_approx_ftz_f32((sc - m) * 1.442695041f32);
             s += w;
 
             let v0 = f16::from_bits(unsafe { *v_ptr.add(kvoff) }) as f32;
@@ -656,7 +656,7 @@ mod kernels {
             let sc = partial_stats[st + 1];
 
             if mc > m {
-                let corr = float::ex2_approx_f32((m - mc) * 1.442695041f32);
+                let corr = float::ex2_approx_ftz_f32((m - mc) * 1.442695041f32);
                 a0 *= corr;
                 a1 *= corr;
                 a2 *= corr;
@@ -664,7 +664,7 @@ mod kernels {
                 s *= corr;
                 m = mc;
             }
-            let w = float::ex2_approx_f32((mc - m) * 1.442695041f32);
+            let w = float::ex2_approx_ftz_f32((mc - m) * 1.442695041f32);
             let wsc = w * sc;
             s += wsc;
 
@@ -681,7 +681,7 @@ mod kernels {
             c += 1;
         }
 
-        let denom = 1.0f32 / s;
+        let denom = float::rcp_approx_ftz_f32(s);
         let out_base = (b * nq + head) * hd + lane * 4;
         let out_ptr = context_out.as_mut_ptr().wrapping_add(out_base);
         let p0 = convert::cvt_f16x2_f32(a0 * denom, a1 * denom);
@@ -919,7 +919,7 @@ mod kernels {
             let mut e = 0.0f32;
             if u >= lo && u < hi {
                 let x = unsafe { *scores.get_unchecked(s_base + u) } * scale;
-                e = float::ex2_approx_f32((x - m) * 1.442695041f32);
+                e = float::ex2_approx_ftz_f32((x - m) * 1.442695041f32);
                 s += e;
             }
             let packed = convert::cvt_f16x2_f32(e, e);
@@ -961,8 +961,8 @@ mod kernels {
         let j = head * rows as usize + row;
 
         let g = f16::from_bits(unsafe { *gate_in.get_unchecked(row * nh + head) }) as f32;
-        let ex = float::ex2_approx_f32(g * -1.442695041f32);
-        let sig = 1.0f32 / (ex + 1.0f32);
+        let ex = float::ex2_approx_ftz_f32(g * -1.442695041f32);
+        let sig = float::rcp_approx_ftz_f32(ex + 1.0f32);
         let den = unsafe { *sums.get_unchecked(j) };
         let scl = sig / den;
 
@@ -1076,7 +1076,7 @@ mod kernels {
             let sc = dot * 0.0883883476f32;
 
             if sc > m {
-                let corr = float::ex2_approx_f32((m - sc) * 1.442695041f32);
+                let corr = float::ex2_approx_ftz_f32((m - sc) * 1.442695041f32);
                 a0 *= corr;
                 a1 *= corr;
                 a2 *= corr;
@@ -1084,7 +1084,7 @@ mod kernels {
                 s *= corr;
                 m = sc;
             }
-            let w = float::ex2_approx_f32((sc - m) * 1.442695041f32);
+            let w = float::ex2_approx_ftz_f32((sc - m) * 1.442695041f32);
             s += w;
 
             let v0 = f16::from_bits(unsafe { *v_ptr.add(kvoff) }) as f32;
@@ -1100,7 +1100,7 @@ mod kernels {
             t += 1;
         }
 
-        let inv_s = 1.0f32 / s;
+        let inv_s = float::rcp_approx_ftz_f32(s);
         let out_off = (b * nq + head) * hd + laneoff;
         let out_ptr = context_out.as_mut_ptr().wrapping_add(out_off);
         let p0 = convert::cvt_f16x2_f32(a0 * inv_s, a1 * inv_s);
@@ -1143,8 +1143,9 @@ mod kernels {
             dim += 32;
         }
         fsum = warp_tree_sum(fsum);
-        let mean = fsum / (hd as f32);
-        let inv = float::rsqrt_approx_f32(mean + eps);
+        // PTX: div.approx.ftz (rcp+mul on SASS) and rsqrt.approx.ftz.
+        let mean = fsum * float::rcp_approx_ftz_f32(hd as f32);
+        let inv = float::rsqrt_approx_ftz_f32(mean + eps);
 
         dim = lane;
         while dim < hd {
@@ -1187,8 +1188,8 @@ mod kernels {
         let mut ctx = ctx_io.as_mut_ptr().wrapping_add(batch_off + head_idx * hd);
         let gate = f16::from_bits(unsafe { *gate_in.as_ptr().add(gate_off) }) as f32;
         let neg = gate * -1.442695041f32;
-        let ex = float::ex2_approx_f32(neg);
-        let sig = 1.0f32 / (ex + 1.0f32);
+        let ex = float::ex2_approx_ftz_f32(neg);
+        let sig = float::rcp_approx_ftz_f32(ex + 1.0f32);
 
         let mut d = dim;
         while d < hd {
